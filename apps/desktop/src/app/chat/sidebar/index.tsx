@@ -240,12 +240,12 @@ export function workspaceGroupsFor(
   }
 
   if (!options.preserveSessionOrder) {
-    // Groups keep recency order (Map insertion = first-seen in the recency-sorted
-    // input, so an active project floats up), and rows *within* a group sort by
-    // last activity (most recent first) so a session that just received a message
-    // floats to the top — consistent with the sessionTime() ordering used
-    // everywhere else in the sidebar. Falls back to started_at when last_active
-    // is unset.
+    // Rows *within* a workspace group sort by last activity (most recent first),
+    // falling back to started_at when last_active is unset. Group order itself is
+    // governed by the persisted workspaceOrderIds applied at the caller (the
+    // orderByIds wrap on agentGroups). This within-group sort only affects the
+    // grouped sidebar view; the default ungrouped recents list is ordered by the
+    // persisted agentOrderIds and does not pass through this function.
     for (const group of groups.values()) {
       group.sessions.sort((a, b) => sessionTime(b) - sessionTime(a))
     }

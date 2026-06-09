@@ -45,7 +45,11 @@ describe('workspaceGroupsFor', () => {
     expect(group.sessions.map(s => s.id)).toEqual(['b', 'a'])
   })
 
-  it('groups sessions by cwd', () => {
+  // Pins CURRENT behavior: the grouped view keys groups on raw cwd. The issue's
+  // Problem 1 (cwd scatter — collapsing one profile's cwds into a single group)
+  // is a separate UX change deferred to a follow-up; this is not an endorsement
+  // of cwd grouping as the desired end state.
+  it('keys workspace groups on cwd (current behavior, pre #42707 grouping change)', () => {
     const groups = workspaceGroupsFor(
       [
         session({ id: 'p1', cwd: '/work/proj' }),
@@ -65,6 +69,21 @@ describe('workspaceGroupsFor', () => {
     expect(groups).toHaveLength(1)
     expect(groups[0].id).toBe('__no_workspace__')
     expect(groups[0].label).toBe('No workspace')
+  })
+
+  it('treats a whitespace-only cwd as no workspace', () => {
+    const groups = workspaceGroupsFor([session({ id: 'w', cwd: '   ' })], 'No workspace')
+    expect(groups).toHaveLength(1)
+    expect(groups[0].id).toBe('__no_workspace__')
+  })
+
+  it('keeps input order for sessions with equal activity (stable sort)', () => {
+    const a = session({ id: 'first', cwd: '/p', last_active: 500 })
+    const b = session({ id: 'second', cwd: '/p', last_active: 500 })
+
+    const [group] = workspaceGroupsFor([a, b], 'No workspace')
+
+    expect(group.sessions.map(s => s.id)).toEqual(['first', 'second'])
   })
 
   it('preserves input order when preserveSessionOrder is set', () => {
