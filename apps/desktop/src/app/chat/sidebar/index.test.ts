@@ -45,11 +45,12 @@ describe('workspaceGroupsFor', () => {
     expect(group.sessions.map(s => s.id)).toEqual(['b', 'a'])
   })
 
-  // Pins CURRENT behavior: the grouped view keys groups on raw cwd. The issue's
-  // Problem 1 (cwd scatter — collapsing one profile's cwds into a single group)
-  // is a separate UX change deferred to a follow-up; this is not an endorsement
-  // of cwd grouping as the desired end state.
-  it('keys workspace groups on cwd (current behavior, pre #42707 grouping change)', () => {
+  // Characterization test (temporary): documents the input setup the sort
+  // tests rely on — the grouped view currently keys groups on raw cwd. This
+  // pins CURRENT behavior, not desired behavior; the cwd-scatter problem is a
+  // separate UX change tracked as a follow-up, and this case should be removed
+  // when cwd grouping is replaced. It does not validate the reported issue.
+  it('keys workspace groups on raw cwd (characterization, remove when grouping changes)', () => {
     const groups = workspaceGroupsFor(
       [
         session({ id: 'p1', cwd: '/work/proj' }),
@@ -86,6 +87,25 @@ describe('workspaceGroupsFor', () => {
     expect(group.sessions.map(s => s.id)).toEqual(['first', 'second'])
   })
 
+  it('sorts rows independently within each group', () => {
+    const groups = workspaceGroupsFor(
+      [
+        session({ id: 'a-old', cwd: '/a', last_active: 100 }),
+        session({ id: 'b-new', cwd: '/b', last_active: 900 }),
+        session({ id: 'a-new', cwd: '/a', last_active: 800 }),
+        session({ id: 'b-old', cwd: '/b', last_active: 200 })
+      ],
+      'No workspace'
+    )
+
+    const byId = new Map(groups.map(g => [g.id, g.sessions.map(s => s.id)]))
+    expect(byId.get('/a')).toEqual(['a-new', 'a-old'])
+    expect(byId.get('/b')).toEqual(['b-new', 'b-old'])
+  })
+
+  // preserveSessionOrder is currently exercised only here (no production caller
+  // passes it yet — it's a retained opt-out for callers that supply a
+  // pre-ordered list). Pins the bypass so the option can't silently regress.
   it('preserves input order when preserveSessionOrder is set', () => {
     const a = session({ id: 'a', cwd: '/work/proj', last_active: 100 })
     const b = session({ id: 'b', cwd: '/work/proj', last_active: 999 })
