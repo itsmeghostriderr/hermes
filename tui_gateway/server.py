@@ -477,17 +477,49 @@ def _attach_worker(sid: str, session: dict, worker) -> None:
     worker.close()
 
 
-def _close_session_by_id(sid: str, *, end_reason: str = "tui_close") -> bool:
+def _stop_session_notification_poller(session: dict) -> None:
+    """Stop the per-session notification poller without finalizing the session.
+
+    Called synchronously when a session is detached from ``_sessions`` so the
+    poller does not keep dequeuing from the process-wide completion queue while
+    slow finalization work runs (possibly on a background thread). Without this,
+    a detached poller can race with other sessions' tests/pollers and emit
+    duplicate ``status.update`` events. ``_finalize_session`` still sets the
+    same stop event later; ``Event.set()`` is idempotent.
+    """
+    stop_event = session.get("_notif_stop")
+    if stop_event is not None:
+        stop_event.set()
+
+
+def _close_session_by_id(
+    sid: str, *, end_reason: str = "tui_close", background: bool = False
+) -> bool:
     """Single idempotent teardown for one session: pop it under the sessions
     lock, then finalize, unregister notify, close agent + slash worker via the
     shared ``_teardown_session`` path. Returns True iff it closed a live
     session. The ``_finalized`` / worker ``_closed`` guards make concurrent or
-    repeat calls (e.g. session.close racing the WS-orphan reaper) harmless."""
+    repeat calls (e.g. session.close racing the WS-orphan reaper) harmless.
+
+    When ``background`` is True, teardown runs on a daemon thread so the caller
+    can return immediately after the session is detached from ``_sessions``.
+    """
     with _sessions_lock:
         session = _sessions.pop(sid, None)
     if session is None:
         return False
-    _teardown_session(session, end_reason=end_reason)
+    _stop_session_notification_poller(session)
+    if background:
+        t = threading.Thread(
+            target=_teardown_session,
+            args=(session,),
+            kwargs={"end_reason": end_reason},
+            daemon=True,
+            name=f"session-close-{sid[:8]}",
+        )
+        t.start()
+    else:
+        _teardown_session(session, end_reason=end_reason)
     return True
 
 
@@ -4670,8 +4702,15 @@ def _(rid, params: dict) -> dict:
     # both tear the same session down. _close_session_by_id is the single
     # idempotent teardown path (pop + _teardown_session) and returns False
     # when the session is already gone.
+    # Finalize in a background thread so slow work — memory commit, DB write,
+    # hook execution — does not block the JSON-RPC response. The frontend awaits
+    # this response before session.create for the new session; latency here
+    # makes /clear feel stuck and leaves old context visible. (#23642)
     with _session_resume_lock:
-        return _ok(rid, {"closed": _close_session_by_id(sid, end_reason="tui_close")})
+        closed = _close_session_by_id(
+            sid, end_reason="tui_close", background=True
+        )
+    return _ok(rid, {"closed": closed})
 
 
 @method("session.branch")
@@ -5152,6 +5191,24 @@ def _notification_event_dedup_key(evt: dict) -> tuple:
     return (evt_sid, evt_type)
 
 
+def _notification_poller_should_halt(
+    session: dict, stop_event: threading.Event, sid: str
+) -> bool:
+    """True when the poller must stop consuming the global completion queue.
+
+    ``session.close`` pops the session and sets ``_notif_stop`` immediately while
+    slow finalization may still run on a background thread. In that window
+    ``_finalized`` is not yet set, but the session is already gone from
+    ``_sessions`` — the poller must not dequeue unrelated events (which would
+    duplicate ``status.update`` in other sessions/tests). Pollers stopped in
+    tests while the session dict is still registered are unaffected.
+    """
+    if not stop_event.is_set() or session.get("_finalized"):
+        return False
+    with _sessions_lock:
+        return sid not in _sessions
+
+
 def _notification_poller_loop(
     stop_event: threading.Event, sid: str, session: dict
 ) -> None:
@@ -5174,6 +5231,10 @@ def _notification_poller_loop(
             evt = process_registry.completion_queue.get(timeout=0.5)
         except Exception:
             continue
+
+        if _notification_poller_should_halt(session, stop_event, sid):
+            process_registry.completion_queue.put(evt)
+            break
 
         # Multiple desktop sessions share this one process-wide queue. Only
         # consume events that belong to *this* session — otherwise a background
@@ -5224,7 +5285,19 @@ def _notification_poller_loop(
     # Drain any remaining events after stop signal (process all pending
     # before exiting so nothing is lost on shutdown). Events owned by other
     # live sessions are set aside and re-queued so their poller still sees them.
+    # When the session was only detached (stop set, finalize still pending),
+    # re-queue everything without dispatching.
     deferred: list = []
+    if _notification_poller_should_halt(session, stop_event, sid):
+        while not process_registry.completion_queue.empty():
+            try:
+                deferred.append(process_registry.completion_queue.get_nowait())
+            except Exception:
+                break
+        for evt in deferred:
+            process_registry.completion_queue.put(evt)
+        return
+
     while not process_registry.completion_queue.empty():
         try:
             evt = process_registry.completion_queue.get_nowait()

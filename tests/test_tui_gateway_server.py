@@ -1256,24 +1256,32 @@ def _session(agent=None, **extra):
 
 
 def test_session_close_commits_memory_and_fires_finalize_hook(monkeypatch):
+    # session.close now finalizes in a background thread; give it time to finish.
     calls = {"hooks": []}
+    done_event = threading.Event()
+
+    def _slow_commit(history):
+        calls.setdefault("history", history)
 
     agent = types.SimpleNamespace(session_id="session-key")
-    agent.commit_memory_session = lambda history: calls.setdefault("history", history)
+    agent.commit_memory_session = _slow_commit
     server._sessions["sid"] = _session(
         agent=agent, history=[{"role": "user", "content": "hello"}]
     )
-    monkeypatch.setattr(
-        server,
-        "_notify_session_boundary",
-        lambda event, session_id: calls["hooks"].append((event, session_id)),
-    )
+
+    def _notify_hook(event, session_id):
+        calls["hooks"].append((event, session_id))
+        done_event.set()
+
+    monkeypatch.setattr(server, "_notify_session_boundary", _notify_hook)
 
     try:
         resp = server.handle_request(
             {"id": "1", "method": "session.close", "params": {"session_id": "sid"}}
         )
         assert resp["result"]["closed"] is True
+        # Wait for background finalization (up to 2s)
+        assert done_event.wait(timeout=2.0), "Background finalization did not complete in time"
         assert calls["history"] == [{"role": "user", "content": "hello"}]
         assert ("on_session_finalize", "session-key") in calls["hooks"]
     finally:
@@ -1382,6 +1390,103 @@ def test_ws_orphan_reap_disabled_when_grace_zero(monkeypatch):
     assert fired["timer"] is False
 
 
+def test_session_close_returns_promptly_despite_slow_finalization(monkeypatch):
+    """session.close must not block the caller while memory commit runs. (#23642)
+
+    /clear in the TUI calls session.close and only then creates the new session.
+    If finalization is slow (e.g. memory commit + DB write), the TUI was left
+    stuck on the old context. Finalization now runs in a background thread so
+    the JSON-RPC response is immediate.
+    """
+    started = threading.Event()
+    finished = threading.Event()
+
+    def _slow_commit(history):
+        started.set()
+        time.sleep(0.3)  # Simulate a 300ms memory commit
+        finished.set()
+
+    agent = types.SimpleNamespace(session_id="slow-session")
+    agent.commit_memory_session = _slow_commit
+    server._sessions["slow-sid"] = _session(
+        agent=agent, history=[{"role": "user", "content": "hello"}]
+    )
+    monkeypatch.setattr(
+        server,
+        "_notify_session_boundary",
+        lambda event, session_id: None,
+    )
+
+    try:
+        t0 = time.monotonic()
+        resp = server.handle_request(
+            {"id": "1", "method": "session.close", "params": {"session_id": "slow-sid"}}
+        )
+        elapsed = time.monotonic() - t0
+        assert resp["result"]["closed"] is True
+        # Response must come back well before the slow commit finishes
+        assert elapsed < 0.25, f"session.close blocked for {elapsed:.3f}s (should be <0.25s)"
+        # The commit must still complete in the background
+        assert finished.wait(timeout=2.0), "Background commit did not complete"
+    finally:
+        server._sessions.pop("slow-sid", None)
+
+
+def test_session_close_stops_notification_poller_before_background_finalize(monkeypatch):
+    """Detached sessions must not keep polling the global completion queue."""
+    from tools.process_registry import process_registry
+
+    finalize_started = threading.Event()
+    release_finalize = threading.Event()
+    emitted = []
+
+    def _slow_finalize(session, end_reason="tui_close"):
+        finalize_started.set()
+        release_finalize.wait(timeout=2.0)
+
+    sess = _session()
+    server._sessions["poll-sid"] = sess
+    monkeypatch.setattr(server, "_finalize_session", _slow_finalize)
+    monkeypatch.setattr(server, "_emit", lambda *a, **kw: emitted.append(a))
+    def _fake_submit(_rid, _sid, session, _text):
+        with session["history_lock"]:
+            session["running"] = False
+
+    monkeypatch.setattr(server, "_run_prompt_submit", _fake_submit)
+    stop = server._start_notification_poller("poll-sid", sess)
+    sess["_notif_stop"] = stop
+
+    while not process_registry.completion_queue.empty():
+        process_registry.completion_queue.get_nowait()
+
+    try:
+        resp = server.handle_request(
+            {"id": "1", "method": "session.close", "params": {"session_id": "poll-sid"}}
+        )
+        assert resp["result"]["closed"] is True
+        assert stop.is_set(), "notification poller must stop when session is detached"
+        assert finalize_started.wait(timeout=2.0), "background finalize did not start"
+
+        process_registry.completion_queue.put({
+            "type": "watch_match",
+            "session_id": "proc_leak_test",
+            "command": "tail -f app.log",
+            "pattern": "READY",
+            "output": "READY on port 8000",
+            "suppressed": 0,
+        })
+        time.sleep(0.6)
+
+        assert not any(
+            a[0] == "status.update" for a in emitted
+        ), "detached poller must not emit after session.close returns"
+    finally:
+        release_finalize.set()
+        server._sessions.pop("poll-sid", None)
+        while not process_registry.completion_queue.empty():
+            process_registry.completion_queue.get_nowait()
+
+
 def test_init_session_fires_reset_hook(monkeypatch):
     hooks = []
 
@@ -1417,7 +1522,9 @@ def test_init_session_fires_reset_hook(monkeypatch):
         )
         assert ("on_session_reset", "session-key") in hooks
     finally:
-        server._sessions.pop(sid, None)
+        session = server._sessions.pop(sid, None)
+        if session is not None:
+            server._stop_session_notification_poller(session)
 
 
 def test_session_title_queues_when_db_row_not_ready(monkeypatch):
@@ -6514,7 +6621,10 @@ def test_notification_poller_emits_distinct_watch_matches_once(monkeypatch):
 
     try:
         server._notification_poller_loop(stop, "sid_watch_dedup", sess)
-        status_calls = [a for a in emitted if a[0] == "status.update"]
+        status_calls = [
+            a for a in emitted
+            if a[0] == "status.update" and a[1] == "sid_watch_dedup"
+        ]
         assert len(status_calls) == 2
         status_text = "\n".join(call[2]["text"] for call in status_calls)
         assert "READY on port 8000" in status_text
@@ -6909,13 +7019,16 @@ def test_session_close_rpc_delegates_to_close_session_by_id(monkeypatch):
     seen = []
     monkeypatch.setattr(
         server, "_close_session_by_id",
-        lambda sid, *, end_reason: bool(seen.append((sid, end_reason))) or True,
+        lambda sid, *, end_reason, background=False: bool(
+            seen.append((sid, end_reason, background))
+        )
+        or True,
     )
     resp = server.handle_request(
         {"id": "1", "method": "session.close", "params": {"session_id": "s9"}}
     )
     assert resp["result"] == {"closed": True}
-    assert seen == [("s9", "tui_close")]
+    assert seen == [("s9", "tui_close", True)]
 
 
 def test_close_sessions_for_transport_closes_flagged_repoints_rest(monkeypatch):
