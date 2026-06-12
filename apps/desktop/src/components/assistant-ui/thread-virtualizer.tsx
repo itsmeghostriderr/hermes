@@ -260,6 +260,9 @@ function useThreadScrollAnchor({
   const programmaticScrollPendingRef = useRef(0)
   const prevSessionKeyRef = useRef(sessionKey)
   const prevGroupCountRef = useRef(0)
+  const enabledRef = useRef(enabled)
+
+  enabledRef.current = enabled
 
   const pinToBottom = useCallback(() => {
     const el = scrollerRef.current
@@ -268,12 +271,12 @@ function useThreadScrollAnchor({
       return
     }
 
-    // Already parked at the bottom: writing `scrollTop` is a no-op and the
-    // browser fires NO scroll event, so arming the programmatic gate here would
-    // leave it permanently set. Repeated pins (streaming heartbeats, the
-    // post-run lock loop) then accumulate the gate, and the next genuine user
-    // scroll-up is misread as one of our programmatic scrolls — re-arming
-    // sticky-bottom and yanking the viewport back down. Refresh trackers, bail.
+    // Already at bottom: writing scrollTop is a no-op and the browser
+    // fires NO scroll event, so arming the programmatic gate here would
+    // leave it permanently set. Repeated pins (streaming heartbeats)
+    // then accumulate the gate, and the next genuine user scroll-up is
+    // misread as one of our programmatic scrolls — re-arming
+    // sticky-bottom and yanking the viewport back down.
     const distFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight)
 
     if (distFromBottom <= AT_BOTTOM_THRESHOLD) {
@@ -284,10 +287,10 @@ function useThreadScrollAnchor({
       return
     }
 
-    // Hold the disarm gate across the scroll event the next line will fire.
-    // Set to 1 rather than incrementing: coalesced writes within a frame fire a
-    // single scroll event, so a counter > 1 can never drain and would swallow a
-    // later real user scroll.
+    // Hold the disarm gate across the scroll event the next line will
+    // fire. Set to 1 (not increment): coalesced writes within a frame
+    // fire a single scroll event, so a counter > 1 can never drain and
+    // would swallow a later real user scroll.
     programmaticScrollPendingRef.current = 1
     scrollElementToBottom(el)
     lastTopRef.current = el.scrollTop
@@ -391,15 +394,69 @@ function useThreadScrollAnchor({
     }
   }, [scrollerRef, stickyBottomRef])
 
-  // Intentionally NO streaming auto-follow. Earlier builds ran a
-  // ResizeObserver here that re-pinned the viewport to the bottom on every
-  // content growth while a turn was running, so the chat tracked tokens as
-  // they streamed. That behavior is removed by request: once a turn is in
-  // flight the viewport stays exactly where the user left it. The viewport
-  // is still moved to the bottom ONCE per user submit / new turn / session
-  // change (see the layout effect and the session-change effect below) so a
-  // freshly submitted message lands in view — but it does not chase the
-  // stream afterward.
+  // Streaming auto-follow: pin the viewport to the bottom when the
+  // virtualizer's total content size grows (new streaming tokens)
+  // while the user is parked at the bottom. useLayoutEffect observes the
+  // committed size change immediately after React mutates the DOM, then the
+  // actual pin is deferred to requestAnimationFrame so rapid token updates
+  // coalesce to at most one scroll write per frame.
+  //
+  // Pins are coalesced to at most once per animation frame via a pending
+  // flag — during streaming, tokens arrive rapidly and getTotalSize()
+  // changes with each one. Without coalescing this would fire pinToBottom()
+  // on every render, causing excessive scrollTop writes and layout work.
+  // Use null as sentinel so the first effect run never treats existing
+  // content as "grew" — auto-follow only triggers on subsequent growth.
+  const prevTotalSizeRef = useRef<number | null>(null)
+  const pinPendingRef = useRef(false)
+  const rafIdRef = useRef<number | null>(null)
+  const totalSize = enabled ? virtualizer.getTotalSize() : null
+
+  const cancelPendingPin = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+
+    pinPendingRef.current = false
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!enabled || totalSize === null) {
+      cancelPendingPin()
+      prevTotalSizeRef.current = null
+
+      return
+    }
+
+    const prevSize = prevTotalSizeRef.current
+    const grew = prevSize !== null && totalSize > prevSize
+    prevTotalSizeRef.current = totalSize
+
+    if (grew && stickyBottomRef.current) {
+      if (!pinPendingRef.current) {
+        pinPendingRef.current = true
+        rafIdRef.current = requestAnimationFrame(() => {
+          pinPendingRef.current = false
+          rafIdRef.current = null
+
+          if (enabledRef.current && stickyBottomRef.current) {
+            pinToBottom()
+          }
+        })
+      }
+    }
+
+  }, [cancelPendingPin, enabled, pinToBottom, stickyBottomRef, totalSize])
+
+  // Unmount-only cleanup: canceling on every totalSize change would keep
+  // pushing the coalesced RAF forward during rapid streaming updates.
+  useLayoutEffect(() => {
+    return () => {
+      cancelPendingPin()
+      prevTotalSizeRef.current = null
+    }
+  }, [cancelPendingPin])
 
   // Jump to bottom on session change OR when an empty thread first gets
   // content. Both share the same intent and the same effect.
