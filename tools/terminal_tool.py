@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import platform
+import re
 import time
 import threading
 import atexit
@@ -45,6 +46,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from utils import env_var_enabled
+from tools.registry import registry
 
 logger = logging.getLogger(__name__)
 
@@ -1230,7 +1232,7 @@ def _get_env_config() -> Dict[str, Any]:
     elif env_type in {"local", "ssh"} and cwd and cwd.startswith("/mnt/"):
         # Convert WSL /mnt/drive/... paths back to Windows when switching
         # from WSL to a Windows-hosted backend (local or SSH).
-                _MNT_RE = re.compile(r"^/mnt/([a-z])(/.*)?$")
+        _MNT_RE = re.compile(r"^/mnt/([a-z])(/.*)?$")
         _m = _MNT_RE.match(cwd)
         if _m:
             drive = _m.group(1).upper() + ":"
