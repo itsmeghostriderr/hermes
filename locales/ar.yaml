@@ -331,6 +331,9 @@ gateway:
     detailed_after_first:     "_(يتوفر الاستخدام التفصيلي بعد أول استجابة من الوكيل)_"
     no_data:                  "لا توجد بيانات استخدام متاحة لهذه الجلسة."
 
+  credits:
+    not_logged_in:            "لست مسجّل الدخول إلى مدخل نوس. سجّل الدخول لعرض رصيدك وإعادة الشحن."
+
   verbose:
     not_enabled:           "الأمر `/verbose` غير مفعّل لمنصات المراسلة.\n\nفعّله في `config.yaml`:\n```yaml\ndisplay:\n  tool_progress_command: true\n```"
     mode_off:              "⚙️ تقدم الأدوات: **متوقف** — لا يُعرض نشاط الأدوات."
