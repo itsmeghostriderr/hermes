@@ -46,7 +46,6 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from utils import env_var_enabled
-from tools.registry import registry
 
 logger = logging.getLogger(__name__)
 
@@ -835,7 +834,7 @@ import sys
 
 
 # Tool description for LLM
-TERMINAL_TOOL_DESCRIPTION = """Execute shell commands on a Linux environment. Filesystem usually persists between calls.
+TERMINAL_TOOL_DESCRIPTION = """Execute shell commands on a Linux environment. Filesystem, current working directory, and exported environment variables persist between calls.
 
 Do NOT use cat/head/tail to read files — use read_file instead.
 Do NOT use grep/rg/find to search — use search_files instead.
@@ -843,6 +842,7 @@ Do NOT use ls to list directories — use search_files(target='files') instead.
 Do NOT use sed/awk to edit files — use patch instead.
 Do NOT use echo/cat heredoc to create files — use write_file instead.
 Reserve terminal for: builds, installs, git, processes, scripts, network, package managers, and anything that needs a shell.
+Because exported environment state persists, activate a virtualenv or export setup variables once per session; do not re-source the same environment before every command unless a command proves the shell state was reset.
 
 Foreground (default): Commands return INSTANTLY when done, even if the timeout is high. Set timeout=300 for long builds/scripts — you'll still get the result in seconds if it's fast. Prefer foreground for short commands.
 Background: Set background=true to get a session_id. Almost always pair with notify_on_complete=true — bg without notify runs SILENTLY and you have no way to learn it finished short of calling process(action='poll') yourself. Two legitimate uses:
@@ -1065,7 +1065,6 @@ def _safe_getcwd() -> str:
     except FileNotFoundError:
         return os.getenv("TERMINAL_CWD") or os.path.expanduser("~")
 
-
 _AUTO_SAVED_CWDS: set = set()
 
 def _maybe_convert_and_persist_cwd(
@@ -1145,7 +1144,6 @@ def _get_env_config() -> Dict[str, Any]:
         docker_env = {}
         docker_extra_args = []
 
-    # Default cwd: local uses the host's current directory, ssh uses the
     # ── Per-backend default CWD ──────────────────────────────────────
     # When no per-backend CWD is saved yet, these defaults are used.
     # Users can reset any backend's CWD by clearing its terminal.<name>_cwd
@@ -2534,6 +2532,7 @@ def terminal_tool(
             output = strip_ansi(output)
 
             # Redact secrets from command output (catches env/printenv leaking keys)
+            from agent.redact import redact_sensitive_text
             output = redact_sensitive_text(output.strip()) if output else ""
 
             # Interpret non-zero exit codes that aren't real errors
@@ -2725,6 +2724,7 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
+from tools.registry import registry
 
 TERMINAL_SCHEMA = {
     "name": "terminal",
