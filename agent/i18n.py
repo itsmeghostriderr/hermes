@@ -6,6 +6,11 @@ command replies, restart-drain notices.  Agent-generated output, log lines,
 error tracebacks, tool outputs, and slash-command descriptions all stay in
 English.
 
+One addition on top of the catalogs: a language may register an entry in
+``_RESPONSE_LANGUAGE_GUIDANCE`` (currently only Arabic) to contribute a
+stable response-language hint to the system prompt via
+:func:`response_language_guidance`.
+
 Catalog files live under ``locales/<lang>.yaml`` at the repo root.  Each
 catalog is a flat dict keyed by dotted paths (e.g. ``approval.choose`` or
 ``gateway.approval_expired``).  Missing keys fall back to English; if English
@@ -25,7 +30,8 @@ Language resolution order:
     3. ``display.language`` from config.yaml
     4. ``"en"`` (baseline)
 
-Supported languages: en, zh, ja, de, es, fr, tr, uk.  Unknown values fall back to en.
+Supported languages: en, ar, zh, zh-hant, ja, de, es, fr, tr, uk, af, ko, it,
+ga, pt, ru, hu.  Unknown values fall back to en.
 """
 
 from __future__ import annotations
@@ -41,15 +47,28 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 SUPPORTED_LANGUAGES: tuple[str, ...] = (
-    "en", "zh", "zh-hant", "ja", "de", "es", "fr", "tr", "uk",
+    "en", "ar", "zh", "zh-hant", "ja", "de", "es", "fr", "tr", "uk",
     "af", "ko", "it", "ga", "pt", "ru", "hu",
 )
 DEFAULT_LANGUAGE = "en"
+
+_RESPONSE_LANGUAGE_GUIDANCE: dict[str, str] = {
+    "ar": (
+        "Arabic is the preferred conversation language. Reply in clear Modern "
+        "Standard Arabic when the user writes in Arabic or does not request a "
+        "different language. Preserve code, commands, paths, identifiers, and "
+        "verbatim technical output exactly when translation would change their "
+        "meaning."
+    ),
+}
 
 # Accept a few natural aliases so users who type "chinese" / "zh-CN" / "jp"
 # get the right catalog instead of silently falling back to English.
 _LANGUAGE_ALIASES: dict[str, str] = {
     "english": "en", "en-us": "en", "en-gb": "en",
+    # Arabic — one Modern Standard Arabic catalog serves regional tags.
+    "arabic": "ar", "العربية": "ar", "ar-eg": "ar", "ar-sa": "ar",
+    "ar-ae": "ar", "ar-jo": "ar", "ar-ma": "ar",
     # Simplified Chinese — explicit codes route here; bare "chinese" / "mandarin"
     # also default to Simplified since that's the larger user base.
     "chinese": "zh", "mandarin": "zh", "zh-cn": "zh", "zh-hans": "zh", "zh-sg": "zh",
@@ -249,6 +268,11 @@ def get_language() -> str:
     return DEFAULT_LANGUAGE
 
 
+def response_language_guidance() -> str:
+    """Return stable model guidance for the active display language."""
+    return _RESPONSE_LANGUAGE_GUIDANCE.get(get_language(), "")
+
+
 def t(key: str, lang: str | None = None, **format_kwargs: Any) -> str:
     """Translate a dotted key to the active language.
 
@@ -299,4 +323,5 @@ __all__ = [
     "t",
     "get_language",
     "reset_language_cache",
+    "response_language_guidance",
 ]
