@@ -262,6 +262,59 @@ def _enable_captions_js() -> str:
     """
 
 
+def _enable_captions(page, *, allow_shortcut: bool = True) -> bool:
+    """Best-effort caption toggle without clicking an already-on control."""
+    locators = (
+        lambda: page.get_by_role(
+            "button",
+            name=re.compile(r"turn on captions", re.IGNORECASE),
+        ).first,
+        lambda: page.locator('button[aria-label*="Turn on captions" i]').first,
+        lambda: page.locator('[role="button"][aria-label*="Turn on captions" i]').first,
+    )
+    for make_locator in locators:
+        try:
+            btn = make_locator()
+            if btn.count() and btn.is_visible():
+                btn.click(timeout=3_000)
+                return True
+        except Exception:
+            continue
+
+    if not allow_shortcut:
+        return False
+
+    try:
+        page.keyboard.press("c")
+        return True
+    except Exception:
+        pass
+
+    try:
+        page.evaluate(_enable_captions_js())
+        return True
+    except Exception:
+        return False
+
+
+def _disable_local_media(page) -> int:
+    """Turn off the bot's local mic/camera if Meet left either enabled."""
+    clicked = 0
+    controls = (
+        re.compile(r"turn off microphone", re.IGNORECASE),
+        re.compile(r"turn off camera", re.IGNORECASE),
+    )
+    for label in controls:
+        try:
+            btn = page.get_by_role("button", name=label).first
+            if btn.count() and btn.is_visible():
+                btn.click(timeout=3_000)
+                clicked += 1
+        except Exception:
+            continue
+    return clicked
+
+
 def _start_realtime_speaker(
     *,
     rt: dict,
@@ -444,6 +497,26 @@ def _mac_audio_device_index(device_name: str) -> str:
     return "0"
 
 
+def _apply_meet_proxy_args(chrome_args: list[str]) -> None:
+    """Append a Chromium proxy arg when the runtime explicitly configures one."""
+    proxy_server = os.environ.get("HERMES_MEET_PROXY_SERVER", "").strip()
+    if proxy_server:
+        chrome_args.append(f"--proxy-server={proxy_server}")
+
+
+def _build_browser_launch_config(*, realtime_enabled: bool) -> tuple[list[str], list[str]]:
+    """Return Chromium args and browser permissions for the selected Meet mode."""
+    chrome_args = ["--disable-blink-features=AutomationControlled"]
+    permissions: list[str] = []
+
+    if realtime_enabled:
+        chrome_args.insert(0, "--use-fake-ui-for-media-stream")
+        permissions.append("microphone")
+
+    _apply_meet_proxy_args(chrome_args)
+    return chrome_args, permissions
+
+
 def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
     url = os.environ.get("HERMES_MEET_URL", "").strip()
     out_dir_env = os.environ.get("HERMES_MEET_OUT_DIR", "").strip()
@@ -525,15 +598,8 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
     # Chrome env: if realtime is live on Linux, point PULSE_SOURCE at the
     # virtual source so Chrome's fake mic reads the audio we generate.
     chrome_env = os.environ.copy()
-    chrome_args = [
-        "--use-fake-ui-for-media-stream",
-        "--disable-blink-features=AutomationControlled",
-    ]
-    if not rt["enabled"]:
-        # v1-style fake device (silence) — we don't care about mic content
-        # when we're not speaking.
-        chrome_args.insert(1, "--use-fake-device-for-media-stream")
-    elif rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
+    chrome_args, permissions = _build_browser_launch_config(realtime_enabled=rt["enabled"])
+    if rt["enabled"] and rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
         chrome_env["PULSE_SOURCE"] = rt["bridge_info"].get("device_name", "")
 
     try:
@@ -552,10 +618,11 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
                     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                 ),
-                "permissions": ["microphone", "camera"],
             }
             if auth_state and Path(auth_state).is_file():
                 context_args["storage_state"] = auth_state
+            if permissions:
+                context_args["permissions"] = permissions
             context = browser.new_context(**context_args)
             page = context.new_page()
 
@@ -567,15 +634,13 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
 
             # Guest-mode: Meet shows a name field before "Ask to join". When
             # we're authed, we instead see "Join now".
+            _disable_local_media(page)
             _try_guest_name(page, guest_name)
-            _click_join(page, state)
+            join_clicked = _click_join(page, state)
 
             # Install caption observer and attempt to enable captions.
-            try:
-                page.evaluate(_enable_captions_js())
+            if _enable_captions(page, allow_shortcut=False):
                 state.set(captions_enabled_attempted=True)
-            except Exception:
-                pass
             try:
                 page.evaluate(_CAPTION_OBSERVER_JS)
             except Exception as e:
@@ -584,7 +649,10 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
             # Note: in_call=False until admission is confirmed (we detect
             # either the Leave button or the caption region, signalling we
             # made it past the lobby).
-            state.set(captioning=True, join_attempted_at=time.time())
+            if join_clicked:
+                state.set(captioning=True, join_attempted_at=time.time())
+            else:
+                state.set(captioning=True)
 
             # v2 realtime: start the speaker thread reading from the
             # plugin-side say queue. The thread reads JSONL lines written by
@@ -619,6 +687,8 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
                 os.environ.get("HERMES_MEET_LOBBY_TIMEOUT", "300")
             )
             last_admission_check = 0.0
+            last_caption_enable_check = 0.0
+            last_media_disable_check = 0.0
             while not stop_flag["stop"]:
                 now = time.time()
                 if deadline and now > deadline:
@@ -628,6 +698,8 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
                 # Admission detection every ~3s until admitted.
                 if not state.in_call and (now - last_admission_check) > 3.0:
                     last_admission_check = now
+                    if not state.join_attempted_at and _click_join(page, state):
+                        state.set(join_attempted_at=now)
                     admitted = _detect_admission(page)
                     if admitted:
                         state.set(
@@ -650,6 +722,15 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
                             leave_reason="denied",
                         )
                         break
+
+                if state.in_call and (now - last_media_disable_check) > 3.0:
+                    last_media_disable_check = now
+                    _disable_local_media(page)
+
+                if state.in_call and not state.last_caption_at and (now - last_caption_enable_check) > 3.0:
+                    last_caption_enable_check = now
+                    if _enable_captions(page, allow_shortcut=False):
+                        state.set(captions_enabled_attempted=True)
 
                 try:
                     queued = page.evaluate("window.__hermesMeetDrain && window.__hermesMeetDrain()")
@@ -819,7 +900,7 @@ def _looks_like_human_speaker(speaker: str, bot_guest_name: str) -> bool:
     return True
 
 
-def _click_join(page, state: _BotState) -> None:
+def _click_join(page, state: _BotState) -> bool:
     """Click 'Join now' or 'Ask to join' if either button is visible.
 
     Flags ``lobby_waiting`` when we hit the "waiting for host to admit you"
@@ -832,9 +913,10 @@ def _click_join(page, state: _BotState) -> None:
                 btn.click(timeout=3_000)
                 if label == "Ask to join":
                     state.set(lobby_waiting=True)
-                break
+                return True
         except Exception:
             continue
+    return False
 
 
 def _parse_duration(raw: str) -> Optional[float]:
