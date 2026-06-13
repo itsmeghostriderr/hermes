@@ -205,6 +205,29 @@ docker exec hermes hermes profile delete coder
 
 Under the hood, `hermes gateway start/stop/restart` inside the container is intercepted and routed to `s6-svc` against the right service directory; you don't need to learn the s6 commands directly. For raw supervisor state, use `/command/s6-svstat /run/service/gateway-<name>` (note `/command/` is on PATH only for processes spawned by the supervision tree — when calling from `docker exec`, pass the absolute path).
 
+### Reaching more than one profile's gateway (ports)
+
+Each profile's gateway is its own process loading that profile's `HERMES_HOME`, and the OpenAI-compatible API server (the surface the Desktop app's **Remote Gateway** connection and `/v1/...` clients talk to) defaults to **port 8642 for every profile**. There is no automatic port allocation, so if you start a second profile's gateway without changing its port, it will try to bind 8642 too and fail with a port conflict.
+
+To expose a second profile alongside the default one, give it a distinct `API_SERVER_PORT` in **that profile's** `.env` (these are environment variables, not `config.yaml` keys — there is no `gateway.port` setting):
+
+```sh
+# Create the profile (registers its gateway-<name> s6 slot)
+docker exec hermes hermes profile create work
+
+# Point its API server at a free port (write to the profile's own .env)
+cat >> /opt/data/profiles/work/.env <<'EOF'
+API_SERVER_ENABLED=true
+API_SERVER_PORT=8643
+EOF
+
+docker exec hermes hermes -p work gateway restart
+```
+
+Your existing default-profile connection on 8642 keeps working untouched — the Desktop app just adds a **second** Remote Gateway connection pointing at the new port (with that profile's own basic-auth credentials). With bridge networking, publish the extra port in `docker-compose.yml` (`- "8643:8643"`); with `network_mode: host` the port is already reachable on the host.
+
+The **dashboard** does *not* need a per-profile port: it's a single machine-level service (default `9119`, enabled by `HERMES_DASHBOARD=1`) with a built-in profile switcher, so one dashboard covers every profile.
+
 ### Why one container with many profiles, not many containers
 
 Before the s6 migration, "one container per profile" was the recommended pattern because there was no in-container supervisor to manage multiple gateways. With s6 as PID 1, that's no longer necessary, and the single-container layout is simpler in almost every dimension:
