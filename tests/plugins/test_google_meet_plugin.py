@@ -811,3 +811,245 @@ def test_cmd_install_realtime_skips_when_deps_present(capsys):
     assert sudo_calls == [], f"unexpected sudo invocation: {sudo_calls}"
     out = capsys.readouterr().out
     assert "already installed" in out
+
+
+def test_meet_proxy_env_adds_chromium_proxy_arg(monkeypatch):
+    from plugins.google_meet.meet_bot import _apply_meet_proxy_args
+
+    args = []
+    monkeypatch.setenv("HERMES_MEET_PROXY_SERVER", "http://proxy.example:3128")
+
+    _apply_meet_proxy_args(args)
+
+    assert args == ["--proxy-server=http://proxy.example:3128"]
+
+
+def test_transcribe_browser_config_does_not_create_fake_media_devices(monkeypatch):
+    from plugins.google_meet.meet_bot import _build_browser_launch_config
+
+    monkeypatch.delenv("HERMES_MEET_PROXY_SERVER", raising=False)
+
+    chrome_args, permissions = _build_browser_launch_config(realtime_enabled=False)
+
+    assert "--use-fake-device-for-media-stream" not in chrome_args
+    assert "--use-fake-ui-for-media-stream" not in chrome_args
+    assert permissions == []
+
+
+def test_realtime_browser_config_requests_microphone_without_camera(monkeypatch):
+    from plugins.google_meet.meet_bot import _build_browser_launch_config
+
+    monkeypatch.delenv("HERMES_MEET_PROXY_SERVER", raising=False)
+
+    chrome_args, permissions = _build_browser_launch_config(realtime_enabled=True)
+
+    assert "--use-fake-ui-for-media-stream" in chrome_args
+    assert "--use-fake-device-for-media-stream" not in chrome_args
+    assert permissions == ["microphone"]
+
+
+def test_enable_captions_clicks_visible_turn_on_captions_button_before_keyboard():
+    from plugins.google_meet.meet_bot import _enable_captions
+
+    clicked = []
+    pressed = []
+
+    class _Button:
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 1
+
+        def is_visible(self):
+            return True
+
+        def click(self, **_kwargs):
+            clicked.append("captions")
+
+    class _Keyboard:
+        def press(self, key):
+            pressed.append(key)
+
+    class _Page:
+        keyboard = _Keyboard()
+
+        def get_by_role(self, role, *, name, **_kwargs):
+            assert role == "button"
+            assert name.search("Turn on captions (c)")
+            return _Button()
+
+    assert _enable_captions(_Page()) is True
+    assert clicked == ["captions"]
+    assert pressed == []
+
+
+def test_enable_captions_uses_playwright_keyboard_press():
+    from plugins.google_meet.meet_bot import _enable_captions
+
+    pressed = []
+    evaluated = []
+
+    class _Keyboard:
+        def press(self, key):
+            pressed.append(key)
+
+    class _Page:
+        keyboard = _Keyboard()
+
+        def evaluate(self, script):
+            evaluated.append(script)
+
+    assert _enable_captions(_Page()) is True
+    assert pressed == ["c"]
+    assert evaluated == []
+
+
+def test_enable_captions_can_skip_shortcut_when_controls_are_missing():
+    from plugins.google_meet.meet_bot import _enable_captions
+
+    pressed = []
+    evaluated = []
+
+    class _Keyboard:
+        def press(self, key):
+            pressed.append(key)
+
+    class _Page:
+        keyboard = _Keyboard()
+
+        def evaluate(self, script):
+            evaluated.append(script)
+
+    assert _enable_captions(_Page(), allow_shortcut=False) is False
+    assert pressed == []
+    assert evaluated == []
+
+
+def test_click_join_returns_false_when_join_button_not_ready(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _click_join
+
+    class _MissingButton:
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 0
+
+        def is_visible(self):
+            return False
+
+    class _Page:
+        def get_by_role(self, *_args, **_kwargs):
+            return _MissingButton()
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+
+    assert _click_join(_Page(), state) is False
+    assert state.lobby_waiting is False
+
+
+def test_click_join_returns_true_and_marks_lobby_for_ask_to_join(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _click_join
+
+    clicked = []
+
+    class _Button:
+        def __init__(self, label):
+            self.label = label
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 1 if self.label == "Ask to join" else 0
+
+        def is_visible(self):
+            return self.label == "Ask to join"
+
+        def click(self, **_kwargs):
+            clicked.append(self.label)
+
+    class _Page:
+        def get_by_role(self, _role, *, name, **_kwargs):
+            return _Button(name)
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+
+    assert _click_join(_Page(), state) is True
+    assert clicked == ["Ask to join"]
+    assert state.lobby_waiting is True
+
+
+def test_disable_local_media_clicks_visible_turn_off_controls():
+    from plugins.google_meet.meet_bot import _disable_local_media
+
+    clicked = []
+
+    class _Button:
+        def __init__(self, label):
+            self.label = label
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 1 if self.label in {"Turn off microphone", "Turn off camera"} else 0
+
+        def is_visible(self):
+            return self.count() == 1
+
+        def click(self, **_kwargs):
+            clicked.append(self.label)
+
+    class _Page:
+        def get_by_role(self, _role, *, name, **_kwargs):
+            if name.search("Turn off microphone"):
+                return _Button("Turn off microphone")
+            if name.search("Turn off camera"):
+                return _Button("Turn off camera")
+            return _Button("missing")
+
+    assert _disable_local_media(_Page()) == 2
+    assert clicked == ["Turn off microphone", "Turn off camera"]
+
+
+def test_disable_local_media_ignores_already_off_controls():
+    from plugins.google_meet.meet_bot import _disable_local_media
+
+    clicked = []
+
+    class _MissingButton:
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 0
+
+        def is_visible(self):
+            return False
+
+        def click(self, **_kwargs):
+            clicked.append("unexpected")
+
+    class _Page:
+        def get_by_role(self, _role, *, name, **_kwargs):
+            assert not name.search("Turn on microphone")
+            assert not name.search("Turn on camera")
+            return _MissingButton()
+
+    assert _disable_local_media(_Page()) == 0
+    assert clicked == []
